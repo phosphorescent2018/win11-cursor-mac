@@ -15,7 +15,7 @@ chrono = "0.4"
 plist = "1"
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = ["NSAttributedString", "NSString", "NSRange", "NSData", "NSGeometry"] }
-objc2-app-kit = { version = "0.3", features = ["NSAttributedString", "NSColor", "NSImage", "NSFontDescriptor", "NSTextAttachment", "NSWorkspace", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", features = ["NSAttributedString", "NSColor", "NSImage", "NSFontDescriptor", "NSTextAttachment", "NSCursor"] }
 image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
 tray-icon = { version = "0.28", default-features = false }
 muda = { version = "0.22", default-features = false }

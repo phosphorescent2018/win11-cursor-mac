@@ -111,80 +111,88 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 mod cgs_private {
-    use std::os::raw::c_int;
-
-    #[repr(C)]
-    pub struct ProcessSerialNumber {
-        pub high: u32,
-        pub low: u32,
-    }
+    use std::os::raw::{c_char, c_int};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn CGSMainConnectionID() -> c_int;
-        pub fn CGSRevealCursor(cid: c_int) -> c_int;
-        pub fn CGSHideCursor(cid: c_int) -> c_int;
-        pub fn CGSShowCursor(cid: c_int) -> c_int;
-        pub fn CGSSetDockCursorOverride(cid: c_int, override_cursor: bool);
-        pub fn GetProcessForPID(pid: c_int, psn: *mut ProcessSerialNumber) -> c_int;
-        pub fn CGSGetConnectionIDForPSN(
+        pub fn CGSSetRegisteredCursor(
             cid: c_int,
-            psn: *const ProcessSerialNumber,
-            out_cid: *mut c_int,
+            cursor_name: *const c_char,
+            seed: *mut c_int,
         ) -> c_int;
+        pub fn CGSRevealCursor(cid: c_int) -> c_int;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn current_cursor_is_vertical() -> bool {
+    use objc2_app_kit::NSCursor;
+    use std::ptr::NonNull;
+
+    unsafe {
+        let Some(cursor) = NSCursor::currentSystemCursor() else {
+            return false;
+        };
+        let image = cursor.image();
+        let Some(tiff) = image.TIFFRepresentation() else {
+            return false;
+        };
+        let length = tiff.length();
+        if length == 0 {
+            return false;
+        }
+        let mut bytes = vec![0u8; length];
+        tiff.getBytes_length(
+            NonNull::new_unchecked(bytes.as_mut_ptr().cast()),
+            length,
+        );
+        let Ok(image) = image::load_from_memory(&bytes) else {
+            return false;
+        };
+        let rgba = image.to_rgba8();
+        let (mut min_x, mut max_x, mut min_y, mut max_y) =
+            (u32::MAX, 0u32, u32::MAX, 0u32);
+        let mut found = false;
+        for (x, y, pixel) in rgba.enumerate_pixels() {
+            if pixel[3] > 10 {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+        if !found {
+            return false;
+        }
+        let width = max_x - min_x + 1;
+        let height = max_y - min_y + 1;
+        width * 2 < height
     }
 }
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
-    use objc2_app_kit::NSWorkspace;
     use std::sync::Mutex;
-    use std::time::Duration;
 
     static REFRESH_LOCK: Mutex<()> = Mutex::new(());
     let _guard = REFRESH_LOCK.lock().ok();
 
-    fn active_connection(cid: i32) -> Option<i32> {
-        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-        let pid = app.processIdentifier();
-        let mut psn = cgs_private::ProcessSerialNumber { high: 0, low: 0 };
-        if unsafe { cgs_private::GetProcessForPID(pid, &mut psn) } != 0 {
-            return None;
-        }
-        let mut active = 0;
-        if unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) } == 0
-            && active > 0
-        {
-            Some(active)
-        } else {
-            None
-        }
-    }
-
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
 
-        // Do not re-assign a cursor name here. The active cursor may be an
-        // arrow, I-beam, hand, resize cursor, etc.; forcing ArrowS would only
-        // fix the arrow case. Mousecape has already registered the new image
-        // under the current name, so hide/show/reveal is enough to invalidate
-        // WindowServer's cached bitmap and draw the new image immediately.
-        let mut targets = vec![cid];
-        if let Some(active) = active_connection(cid) {
-            if active != cid {
-                targets.push(active);
-            }
-        }
-
-        for target in targets {
-            let _ = cgs_private::CGSSetDockCursorOverride(target, false);
-            let hidden = cgs_private::CGSHideCursor(target) == 0;
-            std::thread::sleep(Duration::from_millis(4));
-            if hidden {
-                let _ = cgs_private::CGSShowCursor(target);
-            }
-            let _ = cgs_private::CGSRevealCursor(target);
-        }
+        // Mousecape only registers the new bitmaps; it does not update the
+        // current cursor seed. Re-assign the matching current cursor name so
+        // WindowServer creates a new seed and draws the new bitmap at once.
+        let name: &[u8] = if current_cursor_is_vertical() {
+            b"com.apple.coregraphics.IBeamS\0"
+        } else {
+            b"com.apple.coregraphics.ArrowS\0"
+        };
+        let mut seed = 0;
+        let _ = cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr().cast(), &mut seed);
+        let _ = cgs_private::CGSRevealCursor(cid);
     }
 }
 
