@@ -125,7 +125,11 @@ mod cgs_private {
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
+    use std::sync::Mutex;
     use std::time::Duration;
+
+    static REFRESH_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = REFRESH_LOCK.lock().ok();
 
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
@@ -136,9 +140,11 @@ fn force_cursor_refresh() {
         // under the current name, so hide/show/reveal is enough to invalidate
         // WindowServer's cached bitmap and draw the new image immediately.
         let _ = cgs_private::CGSSetDockCursorOverride(cid, false);
-        let _ = cgs_private::CGSHideCursor(cid);
+        let hidden = cgs_private::CGSHideCursor(cid) == 0;
         std::thread::sleep(Duration::from_millis(4));
-        let _ = cgs_private::CGSShowCursor(cid);
+        if hidden {
+            let _ = cgs_private::CGSShowCursor(cid);
+        }
         let _ = cgs_private::CGSRevealCursor(cid);
     }
 }
