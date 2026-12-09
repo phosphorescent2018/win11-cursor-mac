@@ -118,6 +118,11 @@ mod cgs_private {
         pub fn CGSMainConnectionID() -> c_int;
         pub fn CGSGetCursorScale(cid: c_int, out_scale: *mut f32) -> c_int;
         pub fn CGSSetCursorScale(cid: c_int, scale: f32) -> c_int;
+        pub fn CGSSetRegisteredCursor(
+            cid: c_int,
+            cursor_name: *const std::os::raw::c_char,
+            seed: *mut c_int,
+        ) -> c_int;
         pub fn CGSCurrentCursorSeed() -> c_int;
     }
 }
@@ -146,6 +151,19 @@ fn force_cursor_refresh() {
             || !(0.5..=16.0).contains(&scale)
         {
             return;
+        }
+
+        // Mousecape registers the new images globally, but the current cursor
+        // must be re-assigned by name before WindowServer will display it.
+        let names: [&[u8]; 2] = [
+            b"com.apple.coregraphics.ArrowS\0",
+            b"com.apple.coregraphics.Arrow\0",
+        ];
+        for name in names {
+            let mut seed = 0;
+            if cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr().cast(), &mut seed) == 0 {
+                break;
+            }
         }
 
         let seed_before = cgs_private::CGSCurrentCursorSeed();
