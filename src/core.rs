@@ -99,11 +99,11 @@ pub fn apply_cape(path: &Path) -> Result<()> {
     }
     println!("{}", String::from_utf8_lossy(&output.stdout).trim());
     force_cursor_refresh();
-    // Menu tracking can swallow the synthetic event; retry after the menu has closed.
+    // Menu tracking can swallow the synthetic event; retry right after the menu closes.
     let _ = std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(80));
         force_cursor_refresh();
-        std::thread::sleep(std::time::Duration::from_millis(350));
+        std::thread::sleep(std::time::Duration::from_millis(120));
         force_cursor_refresh();
     });
     Ok(())
