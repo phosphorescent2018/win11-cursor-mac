@@ -99,7 +99,22 @@ pub fn apply_cape(path: &Path) -> Result<()> {
     }
     println!("{}", String::from_utf8_lossy(&output.stdout).trim());
     force_cursor_refresh();
+    // Menu tracking can swallow the synthetic event; retry after the menu has closed.
+    let _ = std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        force_cursor_refresh();
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        force_cursor_refresh();
+    });
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGSMainConnectionID() -> u32;
+    fn CGSGetCursorScale(cid: u32, scale: *mut f32) -> i32;
+    fn CGSSetCursorScale(cid: u32, scale: f32) -> i32;
 }
 
 #[cfg(target_os = "macos")]
@@ -130,6 +145,16 @@ fn force_cursor_refresh() {
     let _ = CGDisplayHideCursor(display);
     std::thread::sleep(std::time::Duration::from_millis(8));
     let _ = CGDisplayShowCursor(display);
+    let cid = unsafe { CGSMainConnectionID() };
+    let mut scale = 0.0f32;
+    if unsafe { CGSGetCursorScale(cid, &mut scale) } == 0 && scale > 0.01 {
+        // Mousecape's own display-reconfiguration listener uses this scale nudge
+        // to make WindowServer re-read the registered cursor images immediately.
+        unsafe {
+            let _ = CGSSetCursorScale(cid, scale + 0.3);
+            let _ = CGSSetCursorScale(cid, scale);
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
