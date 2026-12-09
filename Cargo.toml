@@ -1,0 +1,24 @@
+[package]
+name = "w11cursor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "macOS menu bar cursor theme switcher for Windows 11 concept cursors"
+repository = "https://github.com/phosphorescent2018/win11-cursor-mac"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+plist = "1"
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSAttributedString", "NSString", "NSRange", "NSData", "NSGeometry"] }
+objc2-app-kit = { version = "0.3", features = ["NSAttributedString", "NSColor", "NSImage", "NSFontDescriptor", "NSTextAttachment"] }
+objc2-core-foundation = "0.3"
+objc2-core-graphics = { version = "0.3", features = ["CGEvent", "CGEventTypes", "CGRemoteOperation", "CGDirectDisplay"] }
+image = { version = "0.25", default-features = false, features = ["png", "tiff"] }
+tray-icon = { version = "0.28", default-features = false }
+muda = { version = "0.22", default-features = false }
+tao = "0.38"

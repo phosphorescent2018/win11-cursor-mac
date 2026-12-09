@@ -1,0 +1,47 @@
+# Rust build output
+/target/
+**/target/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Logs / runtime state
+*.log
+*.pid
+rotate-state
+cursor-previews/
+
+# Generated palette (contains absolute paths)
+palette.json
+
+# Third-party cursor artwork: never commit
+*.cape
+*.cur
+*.ani
+
+# App bundles / installers
+*.app/
+*.dmg
+*.pkg
+*.zip
+
+# Local LaunchAgent files; keep templates as *.plist.template
+local.w11cursor.*.plist
+
+# Secrets / local env
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.mobileprovision
+
+# Editors
+.idea/
+.vscode/
+*.swp
+*~
+
