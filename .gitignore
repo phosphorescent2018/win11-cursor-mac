@@ -17,10 +17,13 @@ cursor-previews/
 # Generated palette (contains absolute paths)
 palette.json
 
-# Third-party cursor artwork: never commit
+# Third-party cursor artwork: ignored by default, except our own assets
 *.cape
 *.cur
 *.ani
+!assets/w11-cursor-concept/**/*.cape
+!assets/w11-cursor-concept/**/*.cur
+!assets/w11-cursor-concept/**/*.ani
 
 # App bundles / installers
 *.app/

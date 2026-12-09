@@ -17,9 +17,21 @@ macOS 状态栏上的 Win11 概念版光标调色板，核心与界面全部用 
 
 - macOS
 - [Mousecape](https://github.com/alexzielenski/Mousecape)（外部依赖，不随本仓库分发）
-- Windows 11 概念版光标素材：请自行从作者 [Jepri Creations](https://jepricreations.com/products/w11-cursor-concept-free) 获取并转换为 Mousecape 的 `.cape`
+- Windows 11 概念版光标素材：仓库附带最小可运行集；完整原包见 GitHub Releases 的 `assets-v2.4`，原始作品页为 [Jepri Creations](https://jepricreations.com/products/w11-cursor-concept-hdpi)
 
-> 本仓库**不包含**任何第三方 `.cape` / `.cur` / `.ani` 光标美术资源，也不包含 Mousecape.app。仓库里的 MIT 许可证只覆盖 Rust 源码。
+> 仓库附带 `assets/w11-cursor-concept/` 的最小可运行素材（base capes + 默认浅/深色 01 组）；完整原始包见 GitHub Releases。Rust 源码使用 MIT，光标素材按 `assets/w11-cursor-concept/ASSET_LICENSE.md` 单独授权。
+
+## 光标素材
+
+`assets/w11-cursor-concept/` 包含：
+
+- `capes/`：Mousecape 可直接使用的浅色/深色 base cape
+- `source/v2.4/light/default/`：浅色默认配色的 base 光标和 busy/working 动画
+- `source/v2.4/dark/default/`：深色默认配色的 base 光标和 busy/working 动画
+
+完整的 21 个配色和 `默认` / `小型` 两个尺寸约 199MB，放在 GitHub Releases 的 `assets-v2.4` 中，避免每次 clone 都拉取全部原始包。
+
+素材作者为 **Jepri Creations**，详见 [ASSET_LICENSE.md](assets/w11-cursor-concept/ASSET_LICENSE.md) 和 [AUTHORSHIP.md](assets/w11-cursor-concept/AUTHORSHIP.md)。
 
 ## 构建
 
@@ -80,6 +92,7 @@ codesign --force --deep --sign - "$APP"
 
 Rust 源码使用 [MIT License](LICENSE)。
 
-- 本仓库不包含 Windows 11 概念版光标素材；素材版权归 Jepri Creations，使用和再分发请遵守作者条款。
+- Windows 11 概念版光标美术资源：Copyright © 2021–2026 Jepri Creations，按 [assets/w11-cursor-concept/ASSET_LICENSE.md](assets/w11-cursor-concept/ASSET_LICENSE.md) 单独授权，不适用 MIT。
+- 完整原始包（约 199MB）见 GitHub Releases 的 `assets-v2.4`；仓库只保留最小可运行集。
 - Mousecape 是 Alex Zielenski 的独立项目，本仓库不打包、不修改其二进制；其许可证单独适用。
 - Windows 是 Microsoft Corporation 的商标。本项目与 Microsoft 无关联，也不代表其官方产品。
