@@ -113,6 +113,12 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 mod cgs_private {
     use std::os::raw::c_int;
 
+    #[repr(C)]
+    pub struct ProcessSerialNumber {
+        pub high: u32,
+        pub low: u32,
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn CGSMainConnectionID() -> c_int;
@@ -120,16 +126,40 @@ mod cgs_private {
         pub fn CGSHideCursor(cid: c_int) -> c_int;
         pub fn CGSShowCursor(cid: c_int) -> c_int;
         pub fn CGSSetDockCursorOverride(cid: c_int, override_cursor: bool);
+        pub fn GetProcessForPID(pid: c_int, psn: *mut ProcessSerialNumber) -> c_int;
+        pub fn CGSGetConnectionIDForPSN(
+            cid: c_int,
+            psn: *const ProcessSerialNumber,
+            out_cid: *mut c_int,
+        ) -> c_int;
     }
 }
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
+    use objc2_app_kit::NSWorkspace;
     use std::sync::Mutex;
     use std::time::Duration;
 
     static REFRESH_LOCK: Mutex<()> = Mutex::new(());
     let _guard = REFRESH_LOCK.lock().ok();
+
+    fn active_connection(cid: i32) -> Option<i32> {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let pid = app.processIdentifier();
+        let mut psn = cgs_private::ProcessSerialNumber { high: 0, low: 0 };
+        if unsafe { cgs_private::GetProcessForPID(pid, &mut psn) } != 0 {
+            return None;
+        }
+        let mut active = 0;
+        if unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) } == 0
+            && active > 0
+        {
+            Some(active)
+        } else {
+            None
+        }
+    }
 
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
@@ -139,13 +169,22 @@ fn force_cursor_refresh() {
         // fix the arrow case. Mousecape has already registered the new image
         // under the current name, so hide/show/reveal is enough to invalidate
         // WindowServer's cached bitmap and draw the new image immediately.
-        let _ = cgs_private::CGSSetDockCursorOverride(cid, false);
-        let hidden = cgs_private::CGSHideCursor(cid) == 0;
-        std::thread::sleep(Duration::from_millis(4));
-        if hidden {
-            let _ = cgs_private::CGSShowCursor(cid);
+        let mut targets = vec![cid];
+        if let Some(active) = active_connection(cid) {
+            if active != cid {
+                targets.push(active);
+            }
         }
-        let _ = cgs_private::CGSRevealCursor(cid);
+
+        for target in targets {
+            let _ = cgs_private::CGSSetDockCursorOverride(target, false);
+            let hidden = cgs_private::CGSHideCursor(target) == 0;
+            std::thread::sleep(Duration::from_millis(4));
+            if hidden {
+                let _ = cgs_private::CGSShowCursor(target);
+            }
+            let _ = cgs_private::CGSRevealCursor(target);
+        }
     }
 }
 
