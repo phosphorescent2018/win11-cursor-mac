@@ -111,19 +111,7 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 mod cgs_private {
-    use std::os::raw::{c_char, c_int, c_void};
-
-    #[repr(C)]
-    pub struct ProcessSerialNumber {
-        pub high: u32,
-        pub low: u32,
-    }
-
-    #[repr(C)]
-    pub struct CGPoint {
-        pub x: f64,
-        pub y: f64,
-    }
+    use std::os::raw::{c_char, c_int};
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
@@ -136,30 +124,15 @@ mod cgs_private {
             seed: *mut c_int,
         ) -> c_int;
         pub fn CGSCurrentCursorSeed() -> c_int;
-        pub fn GetProcessForPID(pid: c_int, psn: *mut ProcessSerialNumber) -> c_int;
-        pub fn CGSGetConnectionIDForPSN(
-            cid: c_int,
-            psn: *const ProcessSerialNumber,
-            out_cid: *mut c_int,
-        ) -> c_int;
-        pub fn CGPreflightPostEventAccess() -> bool;
-        pub fn CGRequestPostEventAccess() -> bool;
-        pub fn CGEventCreate(source: *mut c_void) -> *mut c_void;
-        pub fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
-        pub fn CGEventCreateMouseEvent(
-            source: *mut c_void,
-            mouse_type: u32,
-            position: CGPoint,
-            mouse_button: u32,
-        ) -> *mut c_void;
-        pub fn CGEventPost(tap: u32, event: *mut c_void);
-        pub fn CFRelease(value: *mut c_void);
+        pub fn CGSRevealCursor(cid: c_int) -> c_int;
+        pub fn CGSHideCursor(cid: c_int) -> c_int;
+        pub fn CGSShowCursor(cid: c_int) -> c_int;
+        pub fn CGSSetDockCursorOverride(cid: c_int, override_cursor: bool);
     }
 }
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
-    use objc2_app_kit::NSWorkspace;
     use std::time::Duration;
 
     struct RestoreScale {
@@ -175,22 +148,6 @@ fn force_cursor_refresh() {
         }
     }
 
-    fn active_connection(cid: i32) -> Option<i32> {
-        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-        let pid = app.processIdentifier();
-        let mut psn = cgs_private::ProcessSerialNumber { high: 0, low: 0 };
-        if unsafe { cgs_private::GetProcessForPID(pid, &mut psn) } != 0 {
-            return None;
-        }
-        let mut active = 0;
-        let err = unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) };
-        if err == 0 && active > 0 {
-            Some(active)
-        } else {
-            None
-        }
-    }
-
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
         let mut scale = 0.0f32;
@@ -200,71 +157,29 @@ fn force_cursor_refresh() {
             return;
         }
 
-        // Mousecape registers the new images globally, but the current cursor
-        // must be re-assigned on the active app's connection as well as ours.
-        let mut targets = Vec::new();
-        if let Some(active) = active_connection(cid) {
-            targets.push(active);
-        }
-        targets.push(cid);
-
-        let names: [&[u8]; 2] = [
+        // Mousecape registers the images in the global cursor registry, but the
+        // window server keeps the current cursor bitmap cached. Re-assign the
+        // names and force the cursor to be shown again; this is the step that
+        // makes the new image appear without moving a physical mouse.
+        let names: [&[u8]; 3] = [
             b"com.apple.coregraphics.ArrowS\0",
+            b"com.apple.coregraphics.ArrowCtx\0",
             b"com.apple.coregraphics.Arrow\0",
         ];
-        for target in targets {
-            for name in names {
-                let mut seed = 0;
-                let rc =
-                    cgs_private::CGSSetRegisteredCursor(target, name.as_ptr().cast(), &mut seed);
-                if rc == 0 {
-                    break;
-                }
+        for name in names {
+            let mut seed = 0;
+            if cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr().cast(), &mut seed) == 0 {
+                break;
             }
         }
+
+        let _ = cgs_private::CGSSetDockCursorOverride(cid, false);
+        let _ = cgs_private::CGSHideCursor(cid);
+        std::thread::sleep(std::time::Duration::from_millis(4));
+        let _ = cgs_private::CGSShowCursor(cid);
+        let _ = cgs_private::CGSRevealCursor(cid);
 
         let seed_before = cgs_private::CGSCurrentCursorSeed();
-
-        // Synthetic CGEvent movement needs Accessibility/Input Monitoring.
-        // It is the only public path that makes the active app re-evaluate its cursor.
-        let post_trusted = cgs_private::CGPreflightPostEventAccess();
-        if post_trusted {
-            let current = cgs_private::CGEventCreate(std::ptr::null_mut());
-            if !current.is_null() {
-                let point = cgs_private::CGEventGetLocation(current);
-                cgs_private::CFRelease(current);
-
-                let moved = cgs_private::CGEventCreateMouseEvent(
-                    std::ptr::null_mut(),
-                    5, // kCGEventMouseMoved
-                    cgs_private::CGPoint {
-                        x: point.x + 2.0,
-                        y: point.y,
-                    },
-                    0, // kCGMouseButtonLeft
-                );
-                if !moved.is_null() {
-                    cgs_private::CGEventPost(0, moved); // kCGHIDEventTap
-                    cgs_private::CFRelease(moved);
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                let restored = cgs_private::CGEventCreateMouseEvent(
-                    std::ptr::null_mut(),
-                    5,
-                    point,
-                    0,
-                );
-                if !restored.is_null() {
-                    cgs_private::CGEventPost(0, restored);
-                    cgs_private::CFRelease(restored);
-                }
-            }
-        } else {
-            static REQUESTED: std::sync::Once = std::sync::Once::new();
-            REQUESTED.call_once(|| {
-                let _ = cgs_private::CGRequestPostEventAccess();
-            });
-        }
 
         // Give mousecloak a moment to finish registering the new images.
         std::thread::sleep(Duration::from_millis(20));
