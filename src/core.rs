@@ -111,19 +111,11 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 mod cgs_private {
-    use std::os::raw::{c_char, c_int};
+    use std::os::raw::c_int;
 
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn CGSMainConnectionID() -> c_int;
-        pub fn CGSGetCursorScale(cid: c_int, out_scale: *mut f32) -> c_int;
-        pub fn CGSSetCursorScale(cid: c_int, scale: f32) -> c_int;
-        pub fn CGSSetRegisteredCursor(
-            cid: c_int,
-            cursor_name: *const c_char,
-            seed: *mut c_int,
-        ) -> c_int;
-        pub fn CGSCurrentCursorSeed() -> c_int;
         pub fn CGSRevealCursor(cid: c_int) -> c_int;
         pub fn CGSHideCursor(cid: c_int) -> c_int;
         pub fn CGSShowCursor(cid: c_int) -> c_int;
@@ -135,82 +127,19 @@ mod cgs_private {
 fn force_cursor_refresh() {
     use std::time::Duration;
 
-    struct RestoreScale {
-        cid: i32,
-        scale: f32,
-    }
-
-    impl Drop for RestoreScale {
-        fn drop(&mut self) {
-            unsafe {
-                let _ = cgs_private::CGSSetCursorScale(self.cid, self.scale);
-            }
-        }
-    }
-
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
-        let mut scale = 0.0f32;
-        if cgs_private::CGSGetCursorScale(cid, &mut scale) != 0
-            || !(0.5..=16.0).contains(&scale)
-        {
-            return;
-        }
 
-        // Mousecape registers the images in the global cursor registry, but the
-        // window server keeps the current cursor bitmap cached. Re-assign the
-        // names and force the cursor to be shown again; this is the step that
-        // makes the new image appear without moving a physical mouse.
-        let names: [&[u8]; 3] = [
-            b"com.apple.coregraphics.ArrowS\0",
-            b"com.apple.coregraphics.ArrowCtx\0",
-            b"com.apple.coregraphics.Arrow\0",
-        ];
-        for name in names {
-            let mut seed = 0;
-            if cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr().cast(), &mut seed) == 0 {
-                break;
-            }
-        }
-
+        // Do not re-assign a cursor name here. The active cursor may be an
+        // arrow, I-beam, hand, resize cursor, etc.; forcing ArrowS would only
+        // fix the arrow case. Mousecape has already registered the new image
+        // under the current name, so hide/show/reveal is enough to invalidate
+        // WindowServer's cached bitmap and draw the new image immediately.
         let _ = cgs_private::CGSSetDockCursorOverride(cid, false);
         let _ = cgs_private::CGSHideCursor(cid);
-        std::thread::sleep(std::time::Duration::from_millis(4));
+        std::thread::sleep(Duration::from_millis(4));
         let _ = cgs_private::CGSShowCursor(cid);
         let _ = cgs_private::CGSRevealCursor(cid);
-
-        let seed_before = cgs_private::CGSCurrentCursorSeed();
-
-        // Give mousecloak a moment to finish registering the new images.
-        std::thread::sleep(Duration::from_millis(20));
-
-        // A tiny scale change invalidates WindowServer's current cursor bitmap
-        // without the visible resize caused by Mousecape's old +0.3 nudge.
-        let probe = if scale < 16.0 {
-            scale + 0.01
-        } else {
-            scale - 0.01
-        };
-        let guard = RestoreScale { cid, scale };
-        if cgs_private::CGSSetCursorScale(cid, probe) == 0 {
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        drop(guard);
-        std::thread::sleep(Duration::from_millis(20));
-
-        // Some macOS builds quantize 0.01 away; retry with 0.1 if the seed did not move.
-        if cgs_private::CGSCurrentCursorSeed() == seed_before {
-            let probe = if scale < 15.5 {
-                scale + 0.1
-            } else {
-                scale - 0.1
-            };
-            let guard = RestoreScale { cid, scale };
-            let _ = cgs_private::CGSSetCursorScale(cid, probe);
-            std::thread::sleep(Duration::from_millis(30));
-            drop(guard);
-            std::thread::sleep(Duration::from_millis(20));
-        }
     }
 }
 
