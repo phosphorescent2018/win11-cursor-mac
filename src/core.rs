@@ -69,16 +69,8 @@ pub fn load_palette(paths: &Paths) -> Result<Vec<ColorEntry>> {
 }
 
 pub fn appearance() -> String {
-    let output = Command::new("/usr/bin/defaults")
-        .args(["read", "-g", "AppleInterfaceStyle"])
-        .output();
-    if let Ok(output) = output {
-        if output.status.success()
-            && String::from_utf8_lossy(&output.stdout).trim() == "Dark"
-        {
-            return "dark".to_string();
-        }
-    }
+    // The light capes are the ones that keep the black outline the user wants.
+    // Do not follow macOS appearance here: the dark capes are outline-less.
     "light".to_string()
 }
 
