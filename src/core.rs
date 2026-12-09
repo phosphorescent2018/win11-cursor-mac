@@ -111,12 +111,18 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 
 #[cfg(target_os = "macos")]
 mod cgs_private {
-    use std::os::raw::c_int;
+    use std::os::raw::{c_char, c_int, c_void};
 
     #[repr(C)]
     pub struct ProcessSerialNumber {
         pub high: u32,
         pub low: u32,
+    }
+
+    #[repr(C)]
+    pub struct CGPoint {
+        pub x: f64,
+        pub y: f64,
     }
 
     #[link(name = "ApplicationServices", kind = "framework")]
@@ -126,7 +132,7 @@ mod cgs_private {
         pub fn CGSSetCursorScale(cid: c_int, scale: f32) -> c_int;
         pub fn CGSSetRegisteredCursor(
             cid: c_int,
-            cursor_name: *const std::os::raw::c_char,
+            cursor_name: *const c_char,
             seed: *mut c_int,
         ) -> c_int;
         pub fn CGSCurrentCursorSeed() -> c_int;
@@ -136,6 +142,18 @@ mod cgs_private {
             psn: *const ProcessSerialNumber,
             out_cid: *mut c_int,
         ) -> c_int;
+        pub fn CGPreflightPostEventAccess() -> bool;
+        pub fn CGRequestPostEventAccess() -> bool;
+        pub fn CGEventCreate(source: *mut c_void) -> *mut c_void;
+        pub fn CGEventGetLocation(event: *mut c_void) -> CGPoint;
+        pub fn CGEventCreateMouseEvent(
+            source: *mut c_void,
+            mouse_type: u32,
+            position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+        pub fn CGEventPost(tap: u32, event: *mut c_void);
+        pub fn CFRelease(value: *mut c_void);
     }
 }
 
@@ -165,9 +183,8 @@ fn force_cursor_refresh() {
             return None;
         }
         let mut active = 0;
-        if unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) } == 0
-            && active > 0
-        {
+        let err = unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) };
+        if err == 0 && active > 0 {
             Some(active)
         } else {
             None
@@ -198,14 +215,56 @@ fn force_cursor_refresh() {
         for target in targets {
             for name in names {
                 let mut seed = 0;
-                if cgs_private::CGSSetRegisteredCursor(target, name.as_ptr().cast(), &mut seed) == 0
-                {
+                let rc =
+                    cgs_private::CGSSetRegisteredCursor(target, name.as_ptr().cast(), &mut seed);
+                if rc == 0 {
                     break;
                 }
             }
         }
 
         let seed_before = cgs_private::CGSCurrentCursorSeed();
+
+        // Synthetic CGEvent movement needs Accessibility/Input Monitoring.
+        // It is the only public path that makes the active app re-evaluate its cursor.
+        let post_trusted = cgs_private::CGPreflightPostEventAccess();
+        if post_trusted {
+            let current = cgs_private::CGEventCreate(std::ptr::null_mut());
+            if !current.is_null() {
+                let point = cgs_private::CGEventGetLocation(current);
+                cgs_private::CFRelease(current);
+
+                let moved = cgs_private::CGEventCreateMouseEvent(
+                    std::ptr::null_mut(),
+                    5, // kCGEventMouseMoved
+                    cgs_private::CGPoint {
+                        x: point.x + 2.0,
+                        y: point.y,
+                    },
+                    0, // kCGMouseButtonLeft
+                );
+                if !moved.is_null() {
+                    cgs_private::CGEventPost(0, moved); // kCGHIDEventTap
+                    cgs_private::CFRelease(moved);
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let restored = cgs_private::CGEventCreateMouseEvent(
+                    std::ptr::null_mut(),
+                    5,
+                    point,
+                    0,
+                );
+                if !restored.is_null() {
+                    cgs_private::CGEventPost(0, restored);
+                    cgs_private::CFRelease(restored);
+                }
+            }
+        } else {
+            static REQUESTED: std::sync::Once = std::sync::Once::new();
+            REQUESTED.call_once(|| {
+                let _ = cgs_private::CGRequestPostEventAccess();
+            });
+        }
 
         // Give mousecloak a moment to finish registering the new images.
         std::thread::sleep(Duration::from_millis(20));
