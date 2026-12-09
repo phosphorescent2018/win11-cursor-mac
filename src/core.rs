@@ -113,6 +113,12 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 mod cgs_private {
     use std::os::raw::c_int;
 
+    #[repr(C)]
+    pub struct ProcessSerialNumber {
+        pub high: u32,
+        pub low: u32,
+    }
+
     #[link(name = "ApplicationServices", kind = "framework")]
     extern "C" {
         pub fn CGSMainConnectionID() -> c_int;
@@ -124,11 +130,18 @@ mod cgs_private {
             seed: *mut c_int,
         ) -> c_int;
         pub fn CGSCurrentCursorSeed() -> c_int;
+        pub fn GetProcessForPID(pid: c_int, psn: *mut ProcessSerialNumber) -> c_int;
+        pub fn CGSGetConnectionIDForPSN(
+            cid: c_int,
+            psn: *const ProcessSerialNumber,
+            out_cid: *mut c_int,
+        ) -> c_int;
     }
 }
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
+    use objc2_app_kit::NSWorkspace;
     use std::time::Duration;
 
     struct RestoreScale {
@@ -144,6 +157,23 @@ fn force_cursor_refresh() {
         }
     }
 
+    fn active_connection(cid: i32) -> Option<i32> {
+        let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
+        let pid = app.processIdentifier();
+        let mut psn = cgs_private::ProcessSerialNumber { high: 0, low: 0 };
+        if unsafe { cgs_private::GetProcessForPID(pid, &mut psn) } != 0 {
+            return None;
+        }
+        let mut active = 0;
+        if unsafe { cgs_private::CGSGetConnectionIDForPSN(cid, &psn, &mut active) } == 0
+            && active > 0
+        {
+            Some(active)
+        } else {
+            None
+        }
+    }
+
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
         let mut scale = 0.0f32;
@@ -154,15 +184,24 @@ fn force_cursor_refresh() {
         }
 
         // Mousecape registers the new images globally, but the current cursor
-        // must be re-assigned by name before WindowServer will display it.
+        // must be re-assigned on the active app's connection as well as ours.
+        let mut targets = Vec::new();
+        if let Some(active) = active_connection(cid) {
+            targets.push(active);
+        }
+        targets.push(cid);
+
         let names: [&[u8]; 2] = [
             b"com.apple.coregraphics.ArrowS\0",
             b"com.apple.coregraphics.Arrow\0",
         ];
-        for name in names {
-            let mut seed = 0;
-            if cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr().cast(), &mut seed) == 0 {
-                break;
+        for target in targets {
+            for name in names {
+                let mut seed = 0;
+                if cgs_private::CGSSetRegisteredCursor(target, name.as_ptr().cast(), &mut seed) == 0
+                {
+                    break;
+                }
             }
         }
 
