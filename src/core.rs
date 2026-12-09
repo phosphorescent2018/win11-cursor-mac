@@ -110,49 +110,75 @@ pub fn apply_cape(path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-#[link(name = "CoreGraphics", kind = "framework")]
-extern "C" {
-    fn CGSMainConnectionID() -> u32;
-    fn CGSGetCursorScale(cid: u32, scale: *mut f32) -> i32;
-    fn CGSSetCursorScale(cid: u32, scale: f32) -> i32;
+mod cgs_private {
+    use std::os::raw::c_int;
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    extern "C" {
+        pub fn CGSMainConnectionID() -> c_int;
+        pub fn CGSGetCursorScale(cid: c_int, out_scale: *mut f32) -> c_int;
+        pub fn CGSSetCursorScale(cid: c_int, scale: f32) -> c_int;
+        pub fn CGSCurrentCursorSeed() -> c_int;
+    }
 }
 
 #[cfg(target_os = "macos")]
 fn force_cursor_refresh() {
-    use objc2_core_foundation::CGPoint;
-    use objc2_core_graphics::{
-        CGDisplayHideCursor, CGDisplayShowCursor, CGEvent, CGEventTapLocation, CGEventType,
-        CGMainDisplayID, CGWarpMouseCursorPosition,
-    };
+    use std::time::Duration;
 
-    let Some(current) = CGEvent::new(None) else {
-        return;
-    };
-    let point = CGEvent::location(Some(&current));
-    let nudged = CGPoint::new(point.x + 1.0, point.y);
-    let _ = CGWarpMouseCursorPosition(nudged);
-    let _ = CGWarpMouseCursorPosition(point);
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    if let Some(event) = CGEvent::new_mouse_event(
-        None,
-        CGEventType::MouseMoved,
-        point,
-        objc2_core_graphics::CGMouseButton::Left,
-    ) {
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+    struct RestoreScale {
+        cid: i32,
+        scale: f32,
     }
-    let display = CGMainDisplayID();
-    let _ = CGDisplayHideCursor(display);
-    std::thread::sleep(std::time::Duration::from_millis(8));
-    let _ = CGDisplayShowCursor(display);
-    let cid = unsafe { CGSMainConnectionID() };
-    let mut scale = 0.0f32;
-    if unsafe { CGSGetCursorScale(cid, &mut scale) } == 0 && scale > 0.01 {
-        // Mousecape's own display-reconfiguration listener uses this scale nudge
-        // to make WindowServer re-read the registered cursor images immediately.
-        unsafe {
-            let _ = CGSSetCursorScale(cid, scale + 0.3);
-            let _ = CGSSetCursorScale(cid, scale);
+
+    impl Drop for RestoreScale {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = cgs_private::CGSSetCursorScale(self.cid, self.scale);
+            }
+        }
+    }
+
+    unsafe {
+        let cid = cgs_private::CGSMainConnectionID();
+        let mut scale = 0.0f32;
+        if cgs_private::CGSGetCursorScale(cid, &mut scale) != 0
+            || !(0.5..=16.0).contains(&scale)
+        {
+            return;
+        }
+
+        let seed_before = cgs_private::CGSCurrentCursorSeed();
+
+        // Give mousecloak a moment to finish registering the new images.
+        std::thread::sleep(Duration::from_millis(20));
+
+        // A tiny scale change invalidates WindowServer's current cursor bitmap
+        // without the visible resize caused by Mousecape's old +0.3 nudge.
+        let probe = if scale < 16.0 {
+            scale + 0.01
+        } else {
+            scale - 0.01
+        };
+        let guard = RestoreScale { cid, scale };
+        if cgs_private::CGSSetCursorScale(cid, probe) == 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        drop(guard);
+        std::thread::sleep(Duration::from_millis(20));
+
+        // Some macOS builds quantize 0.01 away; retry with 0.1 if the seed did not move.
+        if cgs_private::CGSCurrentCursorSeed() == seed_before {
+            let probe = if scale < 15.5 {
+                scale + 0.1
+            } else {
+                scale - 0.1
+            };
+            let guard = RestoreScale { cid, scale };
+            let _ = cgs_private::CGSSetCursorScale(cid, probe);
+            std::thread::sleep(Duration::from_millis(30));
+            drop(guard);
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
