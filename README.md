@@ -29,7 +29,7 @@ macOS 状态栏上的 Win11 概念版光标调色板，核心与界面全部用 
 - `source/v2.4/light/default/`：浅色默认配色的 base 光标和 busy/working 动画
 - `source/v2.4/dark/default/`：深色默认配色的 base 光标和 busy/working 动画
 
-完整的 21 个配色和 `默认` / `小型` 两个尺寸约 199MB，放在 GitHub Releases 的 `assets-v2.4` 中，避免每次 clone 都拉取全部原始包。
+完整的 21 个配色和 `默认` / `小型` 两个尺寸约 199MB，放在 [GitHub Releases](https://github.com/phosphorescent2018/win11-cursor-mac/releases/tag/assets-v2.4) 的 `assets-v2.4` 中，避免每次 clone 都拉取全部原始包。
 
 素材作者为 **Jepri Creations**，详见 [ASSET_LICENSE.md](assets/w11-cursor-concept/ASSET_LICENSE.md) 和 [AUTHORSHIP.md](assets/w11-cursor-concept/AUTHORSHIP.md)。
 
@@ -93,6 +93,6 @@ codesign --force --deep --sign - "$APP"
 Rust 源码使用 [MIT License](LICENSE)。
 
 - Windows 11 概念版光标美术资源：Copyright © 2021–2026 Jepri Creations，按 [assets/w11-cursor-concept/ASSET_LICENSE.md](assets/w11-cursor-concept/ASSET_LICENSE.md) 单独授权，不适用 MIT。
-- 完整原始包（约 199MB）见 GitHub Releases 的 `assets-v2.4`；仓库只保留最小可运行集。
+- 完整原始包（约 199MB）见 [GitHub Releases](https://github.com/phosphorescent2018/win11-cursor-mac/releases/tag/assets-v2.4) 的 `assets-v2.4`；仓库只保留最小可运行集。
 - Mousecape 是 Alex Zielenski 的独立项目，本仓库不打包、不修改其二进制；其许可证单独适用。
 - Windows 是 Microsoft Corporation 的商标。本项目与 Microsoft 无关联，也不代表其官方产品。
