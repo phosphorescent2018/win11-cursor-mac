@@ -147,13 +147,17 @@ fn build_menu(
     };
     let rotation = MenuItem::with_id("toggle-rotation", rotation_title, true, None);
     menu.append(&rotation)?;
-    let next = MenuItem::with_id("next-color", "立即切到下一色", true, None);
+    let next = MenuItem::with_id("next-color", "立即随机切换", true, None);
     menu.append(&next)?;
-
     menu.append(&PredefinedMenuItem::separator())?;
     let white = MenuItem::with_id("white", "恢复白色（停止轮换）", true, None);
     menu.append(&white)?;
-    let preview = MenuItem::with_id("preview", "打开 24 色预览", true, None);
+    let preview = MenuItem::with_id(
+        "preview",
+        format!("打开 {} 色预览", state.palette.len()),
+        true,
+        None,
+    );
     menu.append(&preview)?;
 
     menu.append(&PredefinedMenuItem::separator())?;
@@ -188,7 +192,11 @@ fn handle_event(
         }
         "preview" => {
             let _ = Command::new("/usr/bin/open")
-                .arg(paths.preview_dir.join("cursor-palette-24.png"))
+                .arg(
+                    paths
+                        .preview_dir
+                        .join(format!("cursor-palette-{}.png", state.palette.len())),
+                )
                 .spawn();
         }
         "quit" => std::process::exit(0),

@@ -780,8 +780,31 @@ pub fn rotate_next(paths: &Paths) -> Result<usize> {
         bail!("调色板为空");
     }
     let last = read_state(paths);
-    let next = ((last + 1).rem_euclid(palette.len() as i64)) as usize;
-    apply_index(paths, next)
+    let previous = if last >= 0 {
+        Some((last as usize) % palette.len())
+    } else {
+        None
+    };
+    let mut index = random_index(palette.len());
+    if palette.len() > 1 && Some(index) == previous {
+        index = (index + 1 + random_index(palette.len())) % palette.len();
+    }
+    apply_index(paths, index)
+}
+
+fn random_index(len: usize) -> usize {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut x = nanos ^ ((std::process::id() as u64) << 32) ^ (len as u64).rotate_left(17);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    (x % len as u64) as usize
 }
 
 pub fn rotate_resume(paths: &Paths) -> Result<usize> {
@@ -794,7 +817,24 @@ pub fn rotate_resume(paths: &Paths) -> Result<usize> {
     apply_index(paths, index)
 }
 
+fn persist_rotate_interval(paths: &Paths, seconds: i64) -> Result<()> {
+    let mut value = plist::Value::from_file(&paths.rotate_plist)
+        .with_context(|| format!("读取失败: {}", paths.rotate_plist.display()))?;
+    let dict = value
+        .as_dictionary_mut()
+        .ok_or_else(|| anyhow!("rotate plist 格式不正确"))?;
+    dict.insert(
+        "StartInterval".to_string(),
+        plist::Value::Integer(seconds.into()),
+    );
+    value.to_file_xml(&paths.rotate_plist)?;
+    Ok(())
+}
+
+const ROTATE_SECONDS: i64 = 1800;
+
 pub fn rotate_start(paths: &Paths) -> Result<()> {
+    persist_rotate_interval(paths, ROTATE_SECONDS)?;
     let _ = Command::new("launchctl")
         .args(["unload", &paths.rotate_plist.to_string_lossy()])
         .output();
@@ -809,7 +849,7 @@ pub fn rotate_start(paths: &Paths) -> Result<()> {
         );
     }
     rotate_next(paths)?;
-    println!("已开启自动轮换：每 3600 秒换一次（可用 w11cursor rotate stop 停止）");
+    println!("已开启自动随机轮换：每 1800 秒换一次（可用 w11cursor rotate stop 停止）");
     Ok(())
 }
 
@@ -831,7 +871,7 @@ pub fn rotate_status(paths: &Paths) -> Result<()> {
     let palette = load_palette(paths)?;
     let last = read_state(paths);
     let running = if rotation_running() { "运行中" } else { "未运行" };
-    let interval = plist_integer(&paths.rotate_plist, "StartInterval").unwrap_or(3600);
+    let interval = plist_integer(&paths.rotate_plist, "StartInterval").unwrap_or(ROTATE_SECONDS);
     println!("自动轮换: {running}");
     println!("间隔: {interval} 秒");
     if last >= 0 && !palette.is_empty() {
@@ -841,9 +881,7 @@ pub fn rotate_status(paths: &Paths) -> Result<()> {
         println!("上次: 尚未轮换");
     }
     if !palette.is_empty() {
-        let next = ((last + 1).rem_euclid(palette.len() as i64)) as usize;
-        let entry = &palette[next];
-        println!("下一色: {} ({})", entry.name, entry.hex);
+        println!("下一色: 随机（共 {} 色）", palette.len());
     }
     let current = current_cape();
     println!("当前生效: {}", if current.is_empty() { "系统原版" } else { &current });
@@ -851,16 +889,7 @@ pub fn rotate_status(paths: &Paths) -> Result<()> {
 }
 
 pub fn rotate_interval(paths: &Paths, seconds: i64) -> Result<()> {
-    let mut value = plist::Value::from_file(&paths.rotate_plist)
-        .with_context(|| format!("读取失败: {}", paths.rotate_plist.display()))?;
-    let dict = value
-        .as_dictionary_mut()
-        .ok_or_else(|| anyhow!("rotate plist 格式不正确"))?;
-    dict.insert(
-        "StartInterval".to_string(),
-        plist::Value::Integer(seconds.into()),
-    );
-    value.to_file_xml(&paths.rotate_plist)?;
+    persist_rotate_interval(paths, seconds)?;
     if rotation_running() {
         let _ = Command::new("launchctl")
             .args(["unload", &paths.rotate_plist.to_string_lossy()])
@@ -903,6 +932,7 @@ pub fn generate_previews(paths: &Paths) -> Result<usize> {
     let palette = load_palette(paths)?;
     fs::create_dir_all(&paths.preview_dir)?;
     let mut count = 0;
+    let mut light_tiles = Vec::new();
     for entry in &palette {
         for theme in ["light", "dark"] {
             let cape = paths.rotate_cape(&entry.slug, theme);
@@ -935,9 +965,28 @@ pub fn generate_previews(paths: &Paths) -> Result<usize> {
             let y = ((40 - resized.height()) / 2) as i64;
             image::imageops::overlay(&mut canvas, &resized, x, y);
             canvas.save(paths.preview_dir.join(format!("{}.{}.png", entry.slug, theme)))?;
+            if theme == "light" {
+                light_tiles.push(canvas);
+            }
             count += 1;
         }
     }
+
+    // Contact sheet used by the menu's "打开 N 色预览" item.
+    let columns = 6usize;
+    let rows = light_tiles.len().div_ceil(columns).max(1);
+    let mut sheet = RgbaImage::new((columns * 40) as u32, (rows * 40) as u32);
+    for (index, tile) in light_tiles.iter().enumerate() {
+        let x = ((index % columns) * 40) as i64;
+        let y = ((index / columns) * 40) as i64;
+        image::imageops::overlay(&mut sheet, tile, x, y);
+    }
+    sheet.save(
+        paths
+            .preview_dir
+            .join(format!("cursor-palette-{}.png", palette.len())),
+    )?;
+
     println!("generated {count} cursor previews in {}", paths.preview_dir.display());
     Ok(count)
 }

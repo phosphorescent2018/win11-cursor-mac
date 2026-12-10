@@ -24,9 +24,9 @@ enum Commands {
         #[command(subcommand)]
         action: RotateAction,
     },
-    /// 从 cape 重新生成 24 色光标预览
+    /// 从 cape 重新生成 48 色光标预览
     Previews,
-    /// 从基础 cape 重新生成 24 色（48 个明暗 cape）并写 palette.json
+    /// 从基础 cape 重新生成 48 色（96 个明暗 cape）并写 palette.json
     Palette,
     /// 查看当前轮换状态
     Status,
