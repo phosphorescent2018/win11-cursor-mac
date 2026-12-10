@@ -78,6 +78,12 @@ pub fn apply_cape(path: &Path) -> Result<()> {
     if !path.exists() {
         bail!("找不到 cape: {}", path.display());
     }
+
+    // Capture the exact cursor name before mousecloak replaces the registered
+    // bitmaps. After the apply, the current on-screen bitmap still belongs to
+    // the old registration, so this is the only reliable moment to identify it.
+    let target = capture_refresh_target();
+
     let output = Command::new(MOUSECLOAK)
         .arg("--apply")
         .arg(path)
@@ -90,13 +96,14 @@ pub fn apply_cape(path: &Path) -> Result<()> {
         );
     }
     println!("{}", String::from_utf8_lossy(&output.stdout).trim());
-    force_cursor_refresh();
+    force_cursor_refresh(target.as_ref());
     // Menu tracking can swallow the synthetic event; retry right after the menu closes.
-    let _ = std::thread::spawn(|| {
+    let target_retry = target.clone();
+    let _ = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(80));
-        force_cursor_refresh();
+        force_cursor_refresh(target_retry.as_ref());
         std::thread::sleep(std::time::Duration::from_millis(120));
-        force_cursor_refresh();
+        force_cursor_refresh(target_retry.as_ref());
     });
     Ok(())
 }
@@ -142,19 +149,26 @@ mod cgs_private {
             out_components: *mut c_int,
             out_bits_per_component: *mut c_int,
         ) -> c_int;
-        pub fn CGSCreateRegisteredCursorImage(
+        pub fn CGSGetRegisteredCursorDataSize(
             cid: c_int,
             cursor_name: *const c_char,
-            out_hot_spot: *mut CGPoint,
-        ) -> *mut c_void;
-        pub fn CGImageGetWidth(image: *mut c_void) -> usize;
-        pub fn CGImageGetHeight(image: *mut c_void) -> usize;
-        pub fn CGImageGetBytesPerRow(image: *mut c_void) -> usize;
-        pub fn CGImageGetDataProvider(image: *mut c_void) -> *mut c_void;
-        pub fn CGDataProviderCopyData(provider: *mut c_void) -> *mut c_void;
-        pub fn CFDataGetBytePtr(data: *mut c_void) -> *const u8;
-        pub fn CFDataGetLength(data: *mut c_void) -> isize;
-        pub fn CGImageRelease(image: *mut c_void);
+            out_size: *mut usize,
+        ) -> c_int;
+        pub fn CGSGetRegisteredCursorData2(
+            cid: c_int,
+            cursor_name: *const c_char,
+            data: *mut c_void,
+            data_size: *mut usize,
+            bytes_per_row: *mut c_int,
+            image_size: *mut CGSize,
+            cursor_size: *mut CGSize,
+            hot_spot: *mut CGPoint,
+            bits_per_pixel: *mut c_int,
+            samples_per_pixel: *mut c_int,
+            bits_per_sample: *mut c_int,
+            frame_count: *mut c_int,
+            frame_duration: *mut f32,
+        ) -> c_int;
         pub fn CGSSetConnectionProperty(
             cid: c_int,
             target_cid: c_int,
@@ -166,7 +180,6 @@ mod cgs_private {
             cursor_name: *const c_char,
             seed: *mut c_int,
         ) -> c_int;
-        pub fn CGSRevealCursor(cid: c_int) -> c_int;
         pub fn CFStringCreateWithCString(
             alloc: *mut c_void,
             c_str: *const c_char,
@@ -182,113 +195,179 @@ mod cgs_private {
 }
 
 #[cfg(target_os = "macos")]
-fn cursor_alpha_hash(bytes: &[u8], width: usize, height: usize, row_bytes: usize) -> u64 {
-    let mut hash = 1469598103934665603u64;
-    for y in 0..height {
-        for x in 0..width {
-            let index = y * row_bytes + x * 4 + 3;
-            if index < bytes.len() {
-                hash ^= bytes[index] as u64;
-                hash = hash.wrapping_mul(1099511628211);
-            }
-        }
-    }
-    hash
+const CURSOR_NAMES: &[&str] = &[
+    "com.apple.coregraphics.ArrowS",
+    "com.apple.coregraphics.IBeamS",
+    "com.apple.cursor.13",
+    "com.apple.coregraphics.Alias",
+    "com.apple.coregraphics.Arrow",
+    "com.apple.coregraphics.IBeam",
+    "com.apple.coregraphics.ArrowCtx",
+    "com.apple.coregraphics.Copy",
+    "com.apple.coregraphics.Move",
+    "com.apple.coregraphics.Wait",
+    "com.apple.coregraphics.Empty",
+    "com.apple.cursor.3",
+    "com.apple.cursor.4",
+    "com.apple.cursor.7",
+    "com.apple.cursor.8",
+    "com.apple.cursor.17",
+    "com.apple.cursor.18",
+    "com.apple.cursor.19",
+    "com.apple.cursor.20",
+    "com.apple.cursor.21",
+    "com.apple.cursor.22",
+    "com.apple.cursor.23",
+    "com.apple.cursor.25",
+    "com.apple.cursor.26",
+    "com.apple.cursor.27",
+    "com.apple.cursor.28",
+    "com.apple.cursor.29",
+    "com.apple.cursor.30",
+    "com.apple.cursor.31",
+    "com.apple.cursor.32",
+    "com.apple.cursor.33",
+    "com.apple.cursor.34",
+    "com.apple.cursor.35",
+    "com.apple.cursor.36",
+    "com.apple.cursor.37",
+    "com.apple.cursor.38",
+    "com.apple.cursor.39",
+    "com.apple.cursor.40",
+];
+
+#[derive(Clone)]
+struct RefreshTarget {
+    name: String,
+    before: Vec<u8>,
 }
 
 #[cfg(target_os = "macos")]
-fn registered_cursor_alpha_hash(cid: i32, name: &str) -> Option<u64> {
+fn read_global_cursor_bytes(cid: i32) -> Option<Vec<u8>> {
+    use std::os::raw::c_int;
+
+    unsafe {
+        let mut size: c_int = 0;
+        if cgs_private::CGSGetGlobalCursorDataSize(cid, &mut size) != 0 || size <= 0 {
+            return None;
+        }
+        let mut data = vec![0u8; size as usize];
+        let mut data_size = size;
+        let mut row_bytes: c_int = 0;
+        let mut rect = cgs_private::CGRect::default();
+        let mut hot_spot = cgs_private::CGPoint::default();
+        let mut depth: c_int = 0;
+        let mut components: c_int = 0;
+        let mut bits_per_component: c_int = 0;
+        if cgs_private::CGSGetGlobalCursorData(
+            cid,
+            data.as_mut_ptr().cast(),
+            &mut data_size,
+            &mut row_bytes,
+            &mut rect,
+            &mut hot_spot,
+            &mut depth,
+            &mut components,
+            &mut bits_per_component,
+        ) != 0
+            || data_size <= 0
+            || row_bytes <= 0
+        {
+            return None;
+        }
+        let len = (data_size as usize).min(data.len());
+        Some(data[..len].to_vec())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_registered_cursor_bytes(cid: i32, name: &str) -> Option<Vec<u8>> {
     use std::ffi::CString;
+    use std::os::raw::c_int;
 
     let name = CString::new(name).ok()?;
     unsafe {
+        let mut size: usize = 0;
+        if cgs_private::CGSGetRegisteredCursorDataSize(cid, name.as_ptr(), &mut size) != 0
+            || size == 0
+        {
+            return None;
+        }
+        let mut data = vec![0u8; size];
+        let mut data_size = size;
+        let mut row_bytes: c_int = 0;
+        let mut image_size = cgs_private::CGSize::default();
+        let mut cursor_size = cgs_private::CGSize::default();
         let mut hot_spot = cgs_private::CGPoint::default();
-        let image = cgs_private::CGSCreateRegisteredCursorImage(
+        let mut bits_per_pixel: c_int = 0;
+        let mut samples_per_pixel: c_int = 0;
+        let mut bits_per_sample: c_int = 0;
+        let mut frame_count: c_int = 1;
+        let mut frame_duration: f32 = 0.0;
+        if cgs_private::CGSGetRegisteredCursorData2(
             cid,
             name.as_ptr(),
+            data.as_mut_ptr().cast(),
+            &mut data_size,
+            &mut row_bytes,
+            &mut image_size,
+            &mut cursor_size,
             &mut hot_spot,
-        );
-        if image.is_null() {
+            &mut bits_per_pixel,
+            &mut samples_per_pixel,
+            &mut bits_per_sample,
+            &mut frame_count,
+            &mut frame_duration,
+        ) != 0
+            || data_size == 0
+            || row_bytes <= 0
+        {
             return None;
         }
-        let width = cgs_private::CGImageGetWidth(image);
-        let height = cgs_private::CGImageGetHeight(image);
-        let row_bytes = cgs_private::CGImageGetBytesPerRow(image);
-        let provider = cgs_private::CGImageGetDataProvider(image);
-        if provider.is_null() || width == 0 || height == 0 {
-            cgs_private::CGImageRelease(image);
-            return None;
-        }
-        let data = cgs_private::CGDataProviderCopyData(provider);
-        if data.is_null() {
-            cgs_private::CGImageRelease(image);
-            return None;
-        }
-        let length = cgs_private::CFDataGetLength(data);
-        let ptr = cgs_private::CFDataGetBytePtr(data);
-        let hash = if length > 0 && !ptr.is_null() {
-            let bytes = std::slice::from_raw_parts(ptr, length as usize);
-            Some(cursor_alpha_hash(bytes, width, height, row_bytes))
-        } else {
-            None
-        };
-        cgs_private::CFRelease(data);
-        cgs_private::CGImageRelease(image);
-        hash
+        let len = data_size.min(data.len());
+        Some(data[..len].to_vec())
     }
 }
 
 #[cfg(target_os = "macos")]
-fn force_cursor_refresh() {
+fn capture_refresh_target() -> Option<RefreshTarget> {
+    unsafe {
+        let cid = cgs_private::CGSMainConnectionID();
+        if cid <= 0 {
+            return None;
+        }
+        let before = read_global_cursor_bytes(cid)?;
+        for name in CURSOR_NAMES {
+            let Some(bytes) = read_registered_cursor_bytes(cid, name) else {
+                continue;
+            };
+            if bytes == before {
+                return Some(RefreshTarget {
+                    name: (*name).to_string(),
+                    before,
+                });
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+fn capture_refresh_target() -> Option<RefreshTarget> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn force_cursor_refresh(target: Option<&RefreshTarget>) {
     use std::ffi::CString;
-    use std::os::raw::c_int;
     use std::sync::Mutex;
 
     static REFRESH_LOCK: Mutex<()> = Mutex::new(());
     let _guard = REFRESH_LOCK.lock().ok();
 
-    // Cursor names, in priority order. ArrowS and IBeamS are the names macOS
-    // 26/27 actually draws; Alias and cursor.13 share the pointing-hand shape.
-    const NAMES: &[&str] = &[
-        "com.apple.coregraphics.ArrowS",
-        "com.apple.coregraphics.IBeamS",
-        "com.apple.coregraphics.Alias",
-        "com.apple.cursor.13",
-        "com.apple.coregraphics.Arrow",
-        "com.apple.coregraphics.IBeam",
-        "com.apple.coregraphics.ArrowCtx",
-        "com.apple.coregraphics.Copy",
-        "com.apple.coregraphics.Move",
-        "com.apple.coregraphics.Wait",
-        "com.apple.coregraphics.Empty",
-        "com.apple.cursor.3",
-        "com.apple.cursor.4",
-        "com.apple.cursor.7",
-        "com.apple.cursor.8",
-        "com.apple.cursor.17",
-        "com.apple.cursor.18",
-        "com.apple.cursor.19",
-        "com.apple.cursor.20",
-        "com.apple.cursor.21",
-        "com.apple.cursor.22",
-        "com.apple.cursor.23",
-        "com.apple.cursor.25",
-        "com.apple.cursor.26",
-        "com.apple.cursor.27",
-        "com.apple.cursor.28",
-        "com.apple.cursor.29",
-        "com.apple.cursor.30",
-        "com.apple.cursor.31",
-        "com.apple.cursor.32",
-        "com.apple.cursor.33",
-        "com.apple.cursor.34",
-        "com.apple.cursor.35",
-        "com.apple.cursor.36",
-        "com.apple.cursor.37",
-        "com.apple.cursor.38",
-        "com.apple.cursor.39",
-        "com.apple.cursor.40",
-    ];
+    let Some(target) = target else {
+        return;
+    };
 
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
@@ -314,65 +393,26 @@ fn force_cursor_refresh() {
         );
         cgs_private::CFRelease(key);
 
-        let mut size: c_int = 0;
-        if cgs_private::CGSGetGlobalCursorDataSize(cid, &mut size) != 0 || size <= 0 {
-            return;
-        }
-        let mut buffer = vec![0u8; size as usize];
-        let mut data_size: c_int = size;
-        let mut row_bytes: c_int = 0;
-        let mut rect = cgs_private::CGRect::default();
-        let mut hot_spot = cgs_private::CGPoint::default();
-        let mut depth: c_int = 0;
-        let mut components: c_int = 0;
-        let mut bits_per_component: c_int = 0;
-        if cgs_private::CGSGetGlobalCursorData(
-            cid,
-            buffer.as_mut_ptr().cast(),
-            &mut data_size,
-            &mut row_bytes,
-            &mut rect,
-            &mut hot_spot,
-            &mut depth,
-            &mut components,
-            &mut bits_per_component,
-        ) != 0
-            || row_bytes <= 0
-        {
-            return;
-        }
-
-        let width = rect.size.width as usize;
-        let height = rect.size.height as usize;
-        let current_alpha = cursor_alpha_hash(&buffer, width, height, row_bytes as usize);
-
-        // Find the registered cursor whose alpha mask is the one currently on
-        // screen. This preserves the exact shape (arrow, I-beam, hand, resize,
-        // crosshair, ...) while asking WindowServer for the newly applied cape.
-        let mut matched: Option<&str> = None;
-        for name in NAMES {
-            if let Some(hash) = registered_cursor_alpha_hash(cid, name) {
-                if hash == current_alpha {
-                    matched = Some(name);
-                    break;
-                }
-            }
-        }
-
-        let Some(name) = matched else {
+        // If the user moved onto a different cursor shape after we snapshotted,
+        // do not force the old shape back. The next click will capture the new
+        // shape and refresh it instead.
+        let Some(current) = read_global_cursor_bytes(cid) else {
             return;
         };
-        let Ok(name) = CString::new(name) else {
+        if current != target.before {
+            return;
+        }
+
+        let Ok(name) = CString::new(target.name.as_str()) else {
             return;
         };
         let mut seed = 0;
         let _ = cgs_private::CGSSetRegisteredCursor(cid, name.as_ptr(), &mut seed);
-        let _ = cgs_private::CGSRevealCursor(cid);
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn force_cursor_refresh() {}
+fn force_cursor_refresh(_target: Option<&RefreshTarget>) {}
 
 pub fn reset_cursor() -> Result<()> {
     let output = Command::new(MOUSECLOAK)
