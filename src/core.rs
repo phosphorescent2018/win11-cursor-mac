@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 pub const MOUSECLOAK: &str = "/Applications/Mousecape.app/Contents/MacOS/mousecloak";
 
@@ -82,8 +83,20 @@ pub fn apply_cape(path: &Path) -> Result<()> {
     // Capture the exact cursor name before mousecloak replaces the registered
     // bitmaps. After the apply, the current on-screen bitmap still belongs to
     // the old registration, so this is the only reliable moment to identify it.
+    let t0 = std::time::Instant::now();
     let target = capture_refresh_target();
+    eprintln!("[timing] capture_target={:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
 
+    // The new image can be bound to the current shape before the full
+    // mousecloak apply finishes. mousecloak then updates all remaining shapes;
+    // the user-visible cursor is already the new color.
+    if let Some(target) = target.as_ref() {
+        let t1 = std::time::Instant::now();
+        let _ = apply_cape_image_immediately(path, &target.name);
+        eprintln!("[timing] direct_register={:.1}ms", t1.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let t2 = std::time::Instant::now();
     let output = Command::new(MOUSECLOAK)
         .arg("--apply")
         .arg(path)
@@ -96,6 +109,7 @@ pub fn apply_cape(path: &Path) -> Result<()> {
         );
     }
     println!("{}", String::from_utf8_lossy(&output.stdout).trim());
+    eprintln!("[timing] mousecloak={:.1}ms", t2.elapsed().as_secs_f64() * 1000.0);
     force_cursor_refresh(target.as_ref());
     // Menu tracking can swallow the synthetic event; retry right after the menu closes.
     let target_retry = target.clone();
@@ -180,6 +194,42 @@ mod cgs_private {
             cursor_name: *const c_char,
             seed: *mut c_int,
         ) -> c_int;
+        pub fn CGSRegisterCursorWithImages(
+            cid: c_int,
+            cursor_name: *const c_char,
+            set_globally: bool,
+            instantly: bool,
+            cursor_size: CGSize,
+            hot_spot: CGPoint,
+            frame_count: usize,
+            frame_duration: f64,
+            images: *mut c_void,
+            seed: *mut c_int,
+        ) -> c_int;
+        pub fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        pub fn CGColorSpaceRelease(space: *mut c_void);
+        pub fn CGDataProviderCreateWithCFData(data: *mut c_void) -> *mut c_void;
+        pub fn CGImageCreate(
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bits_per_pixel: usize,
+            bytes_per_row: usize,
+            space: *mut c_void,
+            bitmap_info: u32,
+            provider: *mut c_void,
+            decode: *const f64,
+            should_interpolate: bool,
+            intent: u32,
+        ) -> *mut c_void;
+        pub fn CGImageRelease(image: *mut c_void);
+        pub fn CFDataCreate(alloc: *mut c_void, bytes: *const u8, length: isize) -> *mut c_void;
+        pub fn CFArrayCreate(
+            alloc: *mut c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            callbacks: *const c_void,
+        ) -> *mut c_void;
         pub fn CFStringCreateWithCString(
             alloc: *mut c_void,
             c_str: *const c_char,
@@ -330,6 +380,192 @@ fn read_registered_cursor_bytes(cid: i32, name: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "macos")]
+fn enable_background_cursor(cid: i32) -> bool {
+    unsafe {
+        let key = cgs_private::CFStringCreateWithCString(
+            std::ptr::null_mut(),
+            b"SetsCursorInBackground\0".as_ptr().cast(),
+            0x0800_0100,
+        );
+        if key.is_null() {
+            return false;
+        }
+        let err = cgs_private::CGSSetConnectionProperty(
+            cid,
+            cid,
+            key,
+            cgs_private::kCFBooleanTrue,
+        );
+        cgs_private::CFRelease(key);
+        err == 0
+    }
+}
+
+/// Register the newly selected cape's image for the current shape before the
+/// slower mousecloak process finishes. This makes the visible cursor change
+/// within about a millisecond; mousecloak still updates every other shape.
+#[cfg(target_os = "macos")]
+fn apply_cape_image_immediately(path: &Path, name: &str) -> bool {
+    use std::ffi::CString;
+
+    let Ok(value) = plist::Value::from_file(path) else {
+        return false;
+    };
+    let Some(cursors) = value
+        .as_dictionary()
+        .and_then(|d| d.get("Cursors"))
+        .and_then(|v| v.as_dictionary())
+    else {
+        return false;
+    };
+    let Some(entry) = cursors.get(name).and_then(|v| v.as_dictionary()) else {
+        return false;
+    };
+    let Some(reps) = entry.get("Representations").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    let Some(png) = reps.iter().find_map(|v| v.as_data()) else {
+        return false;
+    };
+    let number = |key: &str| {
+        entry
+            .get(key)
+            .and_then(|v| v.as_real().or_else(|| v.as_signed_integer().map(|n| n as f64)))
+    };
+    let Some(width) = number("PointsWide").filter(|n| *n > 0.0) else {
+        return false;
+    };
+    let Some(height) = number("PointsHigh").filter(|n| *n > 0.0) else {
+        return false;
+    };
+    let hot_x = number("HotSpotX").unwrap_or(0.0);
+    let hot_y = number("HotSpotY").unwrap_or(0.0);
+
+    let Ok(decoded) = image::load_from_memory(png) else {
+        return false;
+    };
+    let rgba = image::imageops::resize(
+        &decoded.to_rgba8(),
+        width.round() as u32,
+        height.round() as u32,
+        FilterType::Lanczos3,
+    );
+    let image_width = rgba.width() as usize;
+    let image_height = rgba.height() as usize;
+    let mut raw = rgba.into_raw();
+    // CoreGraphics expects premultiplied RGBA for kCGImageAlphaPremultipliedLast.
+    for px in raw.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        for channel in &mut px[..3] {
+            *channel = ((*channel as u32 * a + 127) / 255) as u8;
+        }
+    }
+
+    let Ok(name) = CString::new(name) else {
+        return false;
+    };
+    unsafe {
+        let cid = cgs_private::CGSMainConnectionID();
+        if cid <= 0 {
+            return false;
+        }
+        let cf_data =
+            cgs_private::CFDataCreate(std::ptr::null_mut(), raw.as_ptr(), raw.len() as isize);
+        if cf_data.is_null() {
+            return false;
+        }
+        let provider = cgs_private::CGDataProviderCreateWithCFData(cf_data);
+        let space = cgs_private::CGColorSpaceCreateDeviceRGB();
+        if provider.is_null() || space.is_null() {
+            cgs_private::CFRelease(cf_data);
+            if !provider.is_null() {
+                cgs_private::CFRelease(provider);
+            }
+            if !space.is_null() {
+                cgs_private::CGColorSpaceRelease(space);
+            }
+            return false;
+        }
+        let image = cgs_private::CGImageCreate(
+            image_width,
+            image_height,
+            8,
+            32,
+            image_width * 4,
+            space,
+            1, // kCGImageAlphaPremultipliedLast
+            provider,
+            std::ptr::null(),
+            true,
+            0,
+        );
+        cgs_private::CFRelease(provider);
+        cgs_private::CFRelease(cf_data);
+        cgs_private::CGColorSpaceRelease(space);
+        if image.is_null() {
+            return false;
+        }
+
+        enable_background_cursor(cid);
+        let values: [*const std::ffi::c_void; 1] = [image];
+        let array = cgs_private::CFArrayCreate(
+            std::ptr::null_mut(),
+            values.as_ptr(),
+            1,
+            std::ptr::null(),
+        );
+        let mut seed = 0;
+        let err = cgs_private::CGSRegisterCursorWithImages(
+            cid,
+            name.as_ptr(),
+            true,
+            true,
+            cgs_private::CGSize {
+                width,
+                height,
+            },
+            cgs_private::CGPoint {
+                x: hot_x,
+                y: hot_y,
+            },
+            1,
+            1.0,
+            array,
+            &mut seed,
+        );
+        if !array.is_null() {
+            cgs_private::CFRelease(array);
+        }
+        cgs_private::CGImageRelease(image);
+        if err == 0 {
+            eprintln!(
+                "fast cursor refresh: {} {}x{} err={} seed={}",
+                String::from_utf8_lossy(name.to_bytes()),
+                width,
+                height,
+                err,
+                seed
+            );
+        }
+        err == 0
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_cape_image_immediately(_path: &Path, _name: &str) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+static TARGET_NAME_CACHE: Mutex<Option<String>> = Mutex::new(None);
+
+/// Warm the exact-name lookup once at menu-app startup. The first scan reads
+/// every registered shape; subsequent clicks only revalidate the cached name.
+pub fn warm_cursor_target_cache() {
+    let _ = capture_refresh_target();
+}
+
+#[cfg(target_os = "macos")]
 fn capture_refresh_target() -> Option<RefreshTarget> {
     unsafe {
         let cid = cgs_private::CGSMainConnectionID();
@@ -337,11 +573,27 @@ fn capture_refresh_target() -> Option<RefreshTarget> {
             return None;
         }
         let before = read_global_cursor_bytes(cid)?;
+
+        let cached = TARGET_NAME_CACHE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(name) = cached {
+            if let Some(bytes) = read_registered_cursor_bytes(cid, &name) {
+                if bytes == before {
+                    return Some(RefreshTarget { name, before });
+                }
+            }
+        }
+
         for name in CURSOR_NAMES {
             let Some(bytes) = read_registered_cursor_bytes(cid, name) else {
                 continue;
             };
             if bytes == before {
+                if let Ok(mut cache) = TARGET_NAME_CACHE.lock() {
+                    *cache = Some((*name).to_string());
+                }
                 return Some(RefreshTarget {
                     name: (*name).to_string(),
                     before,

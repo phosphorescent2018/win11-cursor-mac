@@ -48,6 +48,7 @@ enum RotateAction {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let paths = Paths::new();
+    core::warm_cursor_target_cache();
 
     match cli.command {
         Commands::Menu => menu::run(paths),
