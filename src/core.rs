@@ -787,7 +787,7 @@ pub fn rotate_next(paths: &Paths) -> Result<usize> {
     };
     let mut index = random_index(palette.len());
     if palette.len() > 1 && Some(index) == previous {
-        index = (index + 1 + random_index(palette.len())) % palette.len();
+        index = (index + 1 + random_index(palette.len() - 1)) % palette.len();
     }
     apply_index(paths, index)
 }
